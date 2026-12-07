@@ -62,6 +62,64 @@ audit_own_repository() {
     return 0
 }
 
+audit_npm_vulnerability_count() {
+    jq -ser 'select(length == 1) | .[0].metadata.vulnerabilities.total | select(type == "number" and . >= 0 and floor == .)'
+}
+
+audit_composer_major_count() {
+    jq -ser --arg field "${1:-installed}" 'select(length == 1) | .[0] | if . == [] then 0 else .[$field] | arrays | length end'
+}
+
+audit_update_preview() (
+    local manager="$1" directory="$2" temporary file output result=0 count
+    shift 2
+    directory=$(realpath -e -- "$directory") || return 1
+    temporary=$(mktemp -d) || return 1
+    trap 'if (( $? != 0 )); then printf "%s %s update preview %s unavailable\n" "$(date +%T)" "$manager" "$directory" >> "$audit_log"; fi; rm -rf -- "$temporary"' EXIT
+    case "$manager" in
+        npm)
+            local -a files=(package.json package-lock.json npm-shrinkwrap.json .npmrc)
+            local local_dependencies dependency source destination
+            local_dependencies=$(jq -r '
+                if .workspaces then error("Workspace preview unsupported") else
+                    ((.dependencies // {}) + (.devDependencies // {}) + (.optionalDependencies // {}) + (.peerDependencies // {}))
+                    | .[] | select(type == "string" and startswith("file:")) | ltrimstr("file:")
+                end' "$directory/package.json") || return 1
+            while IFS= read -r dependency; do
+                [[ -n "$dependency" ]] || continue
+                [[ "$dependency" != /* ]] || return 1
+                source=$(realpath -e -- "$directory/$dependency") || return 1
+                [[ "$source" = "$directory/"* ]] || return 1
+                destination="$temporary/${source#"$directory/"}"
+                mkdir -p -- "$(dirname -- "$destination")" || return 1
+                cp -a -- "$source" "$destination" || return 1
+            done <<< "$local_dependencies"
+            ;;
+        composer)
+            local -a files=(composer.json composer.lock auth.json)
+            ;;
+    esac
+    for file in "${files[@]}"; do
+        [[ ! -f "$directory/$file" ]] || cp -- "$directory/$file" "$temporary/" || return 1
+    done
+    cd "$temporary" || return 1
+    if [[ "$manager" = npm ]]; then
+        timeout 120s npm update --package-lock-only --ignore-scripts --no-audit --no-fund "${npm_network_options[@]}" -- "$@" >/dev/null 2>&1 || return 1
+        cmp -s "$directory/package.json" package.json || return 1
+        [[ -f package-lock.json || -f npm-shrinkwrap.json ]] || return 1
+        output=$(npm audit --json "${npm_network_options[@]}" 2>/dev/null) || result=$?
+        [[ "$result" -le 1 ]] && count=$(audit_npm_vulnerability_count <<< "$output") || return 1
+        [[ "$result" -eq 0 || "$count" -gt 0 ]] || return 1
+    else
+        timeout 120s php8.5 "$(command -v composer)" update --no-install --no-scripts --no-plugins --no-interaction --no-progress >/dev/null 2>&1 || return 1
+        cmp -s "$directory/composer.json" composer.json && [[ -f composer.lock ]] || return 1
+        output=$(timeout 60s php8.5 "$(command -v composer)" outdated -D --major-only --locked --format=json --no-interaction --no-plugins 2>/dev/null) || return 1
+        count=$(audit_composer_major_count locked <<< "$output") || return 1
+    fi
+    printf '%s %s update preview %s remaining=%s\n' "$(date +%T)" "$manager" "$directory" "$count" >> "$audit_log"
+    printf '%s\n' "$count"
+)
+
 if ignored_folders=$(yq -r '.ignore_from_audit // [] | .[]' /etc/lamp-config/setup.yaml); then
     while IFS= read -r folder; do
         [[ -n "$folder" ]] && ignored["$folder"]=1
@@ -137,6 +195,7 @@ done
 printf 'Analyzing %d projects...\n\n' "$projects"
 audit_log=/tmp/lamp-audit.log
 : > "$audit_log"
+npm_network_options=(--fetch-timeout=10000 --fetch-retries=2 --fetch-retry-mintimeout=1000 --fetch-retry-maxtimeout=2000)
 
 for d in ./*/; do
     n=$(basename "$d")
@@ -205,14 +264,24 @@ for d in ./*/; do
                     npm_audit_result=0
                     npm_audit_options=()
                     [[ -f "$directory/package-lock.json" || -f "$directory/npm-shrinkwrap.json" ]] || npm_audit_options+=(--no-package-lock)
-                    security=$(cd "$directory" && npm audit --json "${npm_audit_options[@]}" --fetch-timeout=10000 --fetch-retries=2 --fetch-retry-mintimeout=1000 --fetch-retry-maxtimeout=2000 2>"$audit_log.stderr") || npm_audit_result=$?
-                    if [[ "$npm_audit_result" -le 1 ]] && vulnerabilities=$(jq -er '.metadata.vulnerabilities.total | select(type == "number" and . >= 0 and floor == .)' <<< "$security" 2>/dev/null); then
-                        npm_vulnerabilities=$((npm_vulnerabilities + vulnerabilities))
-                        [[ "$vulnerabilities" -gt 0 ]] && dependency_details+=("${manifest#"$d"}: npm vulnerabilities ($vulnerabilities)")
+                    security=$(cd "$directory" && npm audit --json "${npm_audit_options[@]}" "${npm_network_options[@]}" 2>"$audit_log.stderr") || npm_audit_result=$?
+                    if [[ "$npm_audit_result" -le 1 ]] && vulnerabilities=$(audit_npm_vulnerability_count <<< "$security" 2>/dev/null); then
                         if [[ "$npm_audit_result" -ne 0 && "$vulnerabilities" -eq 0 ]]; then
                             npm_audit_failed=1
                             dependency_details+=("${manifest#"$d"}: npm audit failed")
                         fi
+                        if (( vulnerabilities > 0 )); then
+                            # Try the affected packages first to avoid unrelated updates.
+                            mapfile -t affected_packages < <(jq -r '.vulnerabilities // {} | to_entries[] | select(any(.value.via[]?; type == "object")) | .key' <<< "$security")
+                            if (( ${#affected_packages[@]} > 0 )) && updated=$(audit_update_preview npm "$directory" "${affected_packages[@]}"); then
+                                (( updated < vulnerabilities )) && vulnerabilities=$updated
+                            fi
+                            if (( vulnerabilities > 0 )) && updated=$(audit_update_preview npm "$directory"); then
+                                (( updated < vulnerabilities )) && vulnerabilities=$updated
+                            fi
+                        fi
+                        npm_vulnerabilities=$((npm_vulnerabilities + vulnerabilities))
+                        [[ "$vulnerabilities" -gt 0 ]] && dependency_details+=("${manifest#"$d"}: npm vulnerabilities ($vulnerabilities)")
                     else
                         npm_audit_failed=1
                         npm_audit_error=$(jq -r '.error.code // "invalid response"' <<< "$security" 2>/dev/null) || npm_audit_error='invalid response'
@@ -247,7 +316,10 @@ for d in ./*/; do
                 ;;
             */composer.json)
                 if composer_output=$(cd "$directory" && php8.5 "$(command -v composer)" outdated -D --major-only --format=json --no-interaction 2>/dev/null) &&
-                    major_updates=$(jq -ser 'select(length == 1) | .[0] | if . == [] then 0 else .installed | arrays | length end' <<< "$composer_output" 2>/dev/null); then
+                    major_updates=$(audit_composer_major_count <<< "$composer_output" 2>/dev/null); then
+                    if (( major_updates > 0 )) && updated=$(audit_update_preview composer "$directory"); then
+                        major_updates=$updated
+                    fi
                     if ((major_updates > 0)); then
                         composer_major_updates=1
                         dependency_details+=("${manifest#"$d"}: composer major updates")

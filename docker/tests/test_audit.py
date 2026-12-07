@@ -464,6 +464,7 @@ printf '{"critical":"^9.0.0"}'
         (theme / 'package.json').write_text('{}')
         self.executable('ncu', "printf '{}'")
         self.executable('npm', '''
+[[ "$1" = audit ]] || exit 1
 printf '%s\\n' "$PWD" > "$TEST_ROOT/security-directory"
 printf '{"metadata":{"vulnerabilities":{"total":8}}}'
 exit 1
@@ -472,6 +473,91 @@ exit 1
         self.assertIn('[npm vulnerabilities (8)]', output)
         self.assertIn('0 projects are up to date.', output)
         self.assertEqual(str(theme), (self.root / 'security-directory').read_text().strip())
+
+    def test_npm_update_preview_resolves_findings_without_modifying_project(self):
+        project = self.project('project')
+        manifest = '{"dependencies":{"example":"^1.0.0","local":"file:vendor/local"}}'
+        lock = '{"lockfileVersion":3}'
+        (project / 'package.json').write_text(manifest)
+        (project / 'package-lock.json').write_text(lock)
+        (project / '.npmrc').write_text('fund=false\n')
+        local = project / 'vendor/local'
+        local.mkdir(parents=True)
+        (local / 'package.json').write_text('{"name":"local","version":"1.0.0"}')
+        self.executable('ncu', "printf '{}'")
+        self.executable('npm', '''
+if [[ "$PWD" = "$TEST_ROOT/projects/project" ]]; then
+    [[ "$1" = audit ]] || exit 90
+    printf '{"metadata":{"vulnerabilities":{"total":2}},"vulnerabilities":{"example":{"via":[{"source":1}]},"parent":{"via":["example"]}}}'
+    exit 1
+fi
+if [[ "$1" = update ]]; then
+    [[ "$*" = *--package-lock-only* && "$*" = *--ignore-scripts* && "${!#}" = example ]] || exit 91
+    [[ -f .npmrc && -f vendor/local/package.json ]] || exit 92
+    printf '%s' "$PWD" > "$TEST_ROOT/preview-directory"
+    printf '{"updated":true}' > package-lock.json
+else
+    [[ "$1" = audit && "$(cat package-lock.json)" = '{"updated":true}' ]] || exit 93
+    printf '{"metadata":{"vulnerabilities":{"total":0}}}'
+fi
+''')
+        output = self.invoke()
+        self.assertIn('1 projects are up to date.', output)
+        self.assertNotIn('npm vulnerabilities', output)
+        self.assertEqual(manifest, (project / 'package.json').read_text())
+        self.assertEqual(lock, (project / 'package-lock.json').read_text())
+        self.assertEqual('fund=false\n', (project / '.npmrc').read_text())
+        self.assertFalse((project / 'node_modules').exists())
+        self.assertFalse(Path((self.root / 'preview-directory').read_text()).exists())
+        self.executable('ncu', "printf '{\"example\":\"^2.0.0\"}'")
+        output = self.invoke()
+        self.assertIn('[npm]', output)
+        self.assertNotIn('npm vulnerabilities', output)
+
+    def test_npm_preview_falls_back_to_full_update_and_reports_remaining_findings(self):
+        project = self.project('project')
+        (project / 'package.json').write_text('{"dependencies":{"example":"^1.0.0"}}')
+        self.executable('ncu', "printf '{}'")
+        self.executable('npm', '''
+if [[ "$PWD" = "$TEST_ROOT/projects/project" ]]; then
+    printf '{"metadata":{"vulnerabilities":{"total":8}},"vulnerabilities":{"example":{"via":[{"source":1}]}}}'
+    exit 1
+fi
+if [[ "$1" = update ]]; then
+    [[ "${!#}" != example ]] || exit 1
+    printf '{}' > package-lock.json
+else
+    printf '{"metadata":{"vulnerabilities":{"total":2}}}'
+    exit 1
+fi
+''')
+        output = self.invoke()
+        self.assertIn('[npm vulnerabilities (2)]', output)
+        self.assertFalse((project / 'package-lock.json').exists())
+
+    def test_unsuccessful_or_manifest_changing_npm_previews_keep_original_warning(self):
+        project = self.project('project')
+        (project / 'package.json').write_text('{}')
+        self.executable('ncu', "printf '{}'")
+        self.executable('npm', '''
+if [[ "$PWD" = "$TEST_ROOT/projects/project" ]]; then
+    printf '{"metadata":{"vulnerabilities":{"total":8}}}'
+    exit 1
+fi
+if [[ "$1" = update ]]; then
+    [[ "$PREVIEW" != failed ]] || exit 1
+    printf '{}' > package-lock.json
+    if [[ "$PREVIEW" = changed ]]; then printf '{"changed":true}' > package.json; fi
+else
+    if [[ "$PREVIEW" = invalid ]]; then printf '{"error":{"code":"ENOLOCK"}}'; exit 1; fi
+    printf '{"metadata":{"vulnerabilities":{"total":0}}}'
+fi
+''')
+        for result in ('failed', 'changed', 'invalid'):
+            with self.subTest(result=result):
+                self.assertIn('[npm vulnerabilities (8)]', self.invoke(PREVIEW=result))
+        self.assertEqual('{}', (project / 'package.json').read_text())
+        self.assertFalse((project / 'package-lock.json').exists())
 
     def test_failed_security_audit_is_not_reported_as_clean(self):
         (self.project('project') / 'package.json').write_text('{}')
@@ -523,6 +609,41 @@ esac
         self.assertEqual(1, output.count('composer.json: composer major updates'))
         self.assertEqual(2, output.count('composer.json: composer check failed'))
         self.assertIn('2 projects are up to date.', output)
+
+    def test_composer_update_preview_resolves_only_majors_allowed_by_manifest(self):
+        project = self.project('project')
+        manifest = '{"require":{"vendor/example":">=1.0"}}'
+        (project / 'composer.json').write_text(manifest)
+        (project / 'composer.lock').write_text('{}')
+        self.executable('composer', ':')
+        self.executable('php8.5', '''
+shift
+if [[ "$PWD" = "$TEST_ROOT/projects/project" ]]; then
+    [[ "$1" = outdated ]] || exit 90
+    printf '{"installed":[{"name":"vendor/example","version":"1.0.0","latest":"2.0.0"}]}'
+elif [[ "$1" = update ]]; then
+    [[ "$*" = *--no-install* && "$*" = *--no-scripts* && "$*" = *--no-plugins* ]] || exit 91
+    [[ "$PREVIEW" != failed ]] || exit 1
+    printf '%s' "$PWD" > "$TEST_ROOT/composer-preview"
+    printf '{"updated":true}' > composer.lock
+    if [[ "$PREVIEW" = changed ]]; then printf '{}' > composer.json; fi
+else
+    [[ "$1" = outdated && "$*" = *--locked* && "$(cat composer.lock)" = '{"updated":true}' ]] || exit 92
+    if [[ "$PREVIEW" = remaining ]]; then
+        printf '{"locked":[{"name":"vendor/example","version":"1.1.0","latest":"2.0.0"}]}'
+    else
+        printf '{"locked":[]}'
+    fi
+fi
+''')
+        self.assertIn('1 projects are up to date.', self.invoke(PREVIEW='resolved'))
+        for result in ('failed', 'changed', 'remaining'):
+            with self.subTest(result=result):
+                self.assertIn('[composer major updates]', self.invoke(PREVIEW=result))
+        self.assertEqual(manifest, (project / 'composer.json').read_text())
+        self.assertEqual('{}', (project / 'composer.lock').read_text())
+        self.assertFalse(Path((self.root / 'composer-preview').read_text()).exists())
+        self.assertFalse((project / 'vendor').exists())
 
     def test_no_npm_vulnerabilities_skips_security_for_all_manifests_but_checks_versions(self):
         project = self.project('project')
