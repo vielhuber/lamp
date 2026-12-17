@@ -1301,7 +1301,7 @@ def environment_lock(identity):
 
 
 def add(arguments, settings, identity, current=None, *, force_build=False, reason="creating", batch=None,
-        build_arguments=(), init_build=False):
+        build_arguments=(), restore_worktree_after_build=False):
     # batch collects deferred work of a reconcile run: one apache reload and one php-fpm restart per version at the end,
     # access checks and the connector are handled once by the caller.
     desired = validate_specification({key: getattr(arguments, key) for key in ("git", *ENVIRONMENT_DEFAULTS)})
@@ -1314,21 +1314,21 @@ def add(arguments, settings, identity, current=None, *, force_build=False, reaso
         raise ValueError("The project target exists but is not a directory.")
     restore_commit = None
     worktree_status = ["git", "status", "--porcelain", "--ignore-submodules=none"]
-    if init_build:
+    if restore_worktree_after_build:
         if (not (project / ".git").exists()
                 or run(["git", "rev-parse", "--show-toplevel"], cwd=project, capture=True).strip() != str(project)):
-            raise ValueError("build --init requires a Git checkout at the project root.")
+            raise ValueError("build --restore-worktree-after-build requires a Git checkout at the project root.")
         restore_commit = head_commit(project)
         if restore_commit is None:
-            raise ValueError("build --init requires an existing Git commit.")
+            raise ValueError("build --restore-worktree-after-build requires an existing Git commit.")
         restore_ref = run(["git", "rev-parse", "--symbolic-full-name", "HEAD"], cwd=project, capture=True).strip()
         if (run([*worktree_status, "--untracked-files=all"], cwd=project, capture=True).strip()
                 or run(["git", "clean", "-nd"], cwd=project, capture=True).strip()):
-            raise ValueError("build --init requires a clean Git checkout; preserve existing local changes first.")
+            raise ValueError("build --restore-worktree-after-build requires a clean Git checkout; preserve existing local changes first.")
         if current.get("project_owned"):
             checkout_state = current.get("checkout", specification(current))
             if any(checkout_state[key] != desired[key] for key in ("git", "branch")):
-                raise ValueError("Apply the pending git/branch change before running build --init.")
+                raise ValueError("Apply the pending git/branch change before running build --restore-worktree-after-build.")
     if batch is None:
         sync_visibility(settings, {identity: desired}, identities={identity}, publish=False)
     project_owned = current.get("project_owned", False) if current else not project.exists()
@@ -1493,20 +1493,20 @@ def add(arguments, settings, identity, current=None, *, force_build=False, reaso
                     finally:
                         environment = load_environment(identity)
             if restore_commit is not None:
-                if init_build:
+                if restore_worktree_after_build:
                     environment_project(environment)
                     if project_identity(project) != environment["project_identity"]:
                         raise ValueError("Cannot restore the worktree: the project directory was replaced.")
                 if (run(["git", "rev-parse", "HEAD"], cwd=project, capture=True).strip() != restore_commit
-                        or (init_build and run(["git", "rev-parse", "--symbolic-full-name", "HEAD"],
+                        or (restore_worktree_after_build and run(["git", "rev-parse", "--symbolic-full-name", "HEAD"],
                                               cwd=project, capture=True).strip() != restore_ref)):
                     raise ValueError("Cannot restore the worktree: HEAD changed during the build; changes were kept.")
-                if not init_build or run([*worktree_status, "--untracked-files=no"], cwd=project, capture=True).strip():
+                if not restore_worktree_after_build or run([*worktree_status, "--untracked-files=no"], cwd=project, capture=True).strip():
                     run(["git", "restore", "--source=" + restore_commit, "--staged", "--worktree", "--", "."], cwd=project)
-                if init_build:
+                if restore_worktree_after_build:
                     run(["git", "clean", "-fd"], cwd=project)
                     if run([*worktree_status, "--untracked-files=all"], cwd=project, capture=True).strip():
-                        raise ValueError("build --init could not clean the entire checkout; remaining changes were kept.")
+                        raise ValueError("build --restore-worktree-after-build could not clean the entire checkout; remaining changes were kept.")
                     print(f"🧹 {hostname}: restored tracked files and removed untracked build files", file=sys.stderr)
                 else:
                     print(f"🧹 {hostname}: restored tracked files after the initial build", file=sys.stderr)
@@ -1586,7 +1586,7 @@ def main():
     for command in ("show", "remove", "access"):
         commands.add_parser(command).add_argument("id", type=identity_argument)
     build = commands.add_parser("build")
-    build.add_argument("--init", action="store_true")
+    build.add_argument("--restore-worktree-after-build", action="store_true")
     target = build.add_mutually_exclusive_group(required=True)
     target.add_argument("id", nargs="?", type=identity_argument)
     target.add_argument("--directory", type=Path)
@@ -1925,7 +1925,7 @@ def main():
             # the build reports itself in one line; lamp show <id> prints the details
             with environment_lock(identity):
                 add(argparse.Namespace(**desired[identity]), settings, identity, load_environment(identity), force_build=True, reason="build requested",
-                    build_arguments=build_arguments, init_build=arguments.init)
+                    build_arguments=build_arguments, restore_worktree_after_build=arguments.restore_worktree_after_build)
             return
         else:
             identity = validate_identity(arguments.id)

@@ -433,18 +433,18 @@ class EnvironmentSetupTest(unittest.TestCase):
         self.assertEqual('existing changes', (project / 'user.txt').read_text())
         self.assertEqual('built', (project / 'generated.txt').read_text())
 
-    def test_build_cannot_enable_worktree_restoration(self):
+    def test_build_rejects_the_old_init_option(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
-            self.invoke('build', self.identity, '--restore-worktree-after-build')
+            self.invoke('build', '--init', self.identity)
         self.assertEqual(2, raised.exception.code)
 
-    def test_build_init_restores_tracked_and_removes_new_files(self):
+    def test_build_restores_tracked_and_removes_new_files_on_request(self):
         remote, script = self.prepare_restore_repository()
         self.invoke('add', '--id', self.identity, '--git', remote, '--branch', 'main', '--subdomain', 'static')
         project = control.PROJECTS / 'static'
         script.write_text(script.read_text() + 'mkdir -p output\nprintf build > output/result.txt\n'
                           'printf staged > added.txt\ngit add added.txt\nprintf "%s" "$1" > .env\n')
-        self.invoke('build', '--init', '--directory', str(project), '--', 'argument with spaces')
+        self.invoke('build', '--restore-worktree-after-build', '--directory', str(project), '--', 'argument with spaces')
         self.assertEqual('original', (project / 'generated.txt').read_text())
         self.assertEqual('original', (project / 'deleted.txt').read_text())
         self.assertFalse((project / 'untracked.txt').exists())
@@ -457,7 +457,7 @@ class EnvironmentSetupTest(unittest.TestCase):
         self.assertEqual('built', (project / 'generated.txt').read_text())
         self.assertEqual('new', (project / 'untracked.txt').read_text())
 
-    def test_build_init_rejects_existing_changes_before_running_the_build(self):
+    def test_build_restore_rejects_existing_changes_before_running_the_build(self):
         remote, script = self.prepare_restore_repository()
         self.invoke('add', '--id', self.identity, '--git', remote, '--branch', 'main', '--subdomain', 'static')
         project = control.PROJECTS / 'static'
@@ -470,7 +470,7 @@ class EnvironmentSetupTest(unittest.TestCase):
                 else:
                     entry.write_text(contents)
                 with self.assertRaisesRegex(ValueError, 'requires a clean Git checkout'):
-                    self.invoke('build', '--init', self.identity)
+                    self.invoke('build', '--restore-worktree-after-build', self.identity)
                 self.assertFalse((project / 'build-ran').exists())
                 if contents is None:
                     entry.rmdir()
@@ -482,23 +482,23 @@ class EnvironmentSetupTest(unittest.TestCase):
                         entry.unlink()
                 self.assertEqual('ready', control.load_environment(self.identity)['status'])
 
-    def test_failed_build_init_keeps_its_changes(self):
+    def test_failed_build_restore_keeps_its_changes(self):
         remote, script = self.prepare_restore_repository()
         self.invoke('add', '--id', self.identity, '--git', remote, '--branch', 'main', '--subdomain', 'static')
         project = control.PROJECTS / 'static'
         script.write_text(script.read_text() + 'exit 3\n')
         with self.assertRaisesRegex(RuntimeError, 'bash failed'):
-            self.invoke('build', '--init', self.identity)
+            self.invoke('build', '--restore-worktree-after-build', self.identity)
         self.assertEqual('built', (project / 'generated.txt').read_text())
         self.assertEqual('new', (project / 'untracked.txt').read_text())
 
-    def test_build_init_does_not_restore_after_a_branch_switch_at_the_same_commit(self):
+    def test_build_restore_does_not_restore_after_a_branch_switch_at_the_same_commit(self):
         remote, script = self.prepare_restore_repository()
         self.invoke('add', '--id', self.identity, '--git', remote, '--branch', 'main', '--subdomain', 'static')
         project = control.PROJECTS / 'static'
         script.write_text(script.read_text() + 'git switch -c build-branch\n')
         with self.assertRaisesRegex(ValueError, 'HEAD changed'):
-            self.invoke('build', '--init', self.identity)
+            self.invoke('build', '--restore-worktree-after-build', self.identity)
         self.assertEqual('built', (project / 'generated.txt').read_text())
         self.assertEqual('new', (project / 'untracked.txt').read_text())
 
