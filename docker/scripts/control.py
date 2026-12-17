@@ -1314,17 +1314,25 @@ def add(arguments, settings, identity, current=None, *, force_build=False, reaso
         raise ValueError("The project target exists but is not a directory.")
     restore_commit = None
     worktree_status = ["git", "status", "--porcelain", "--ignore-submodules=none"]
-    if restore_worktree_after_build:
+
+    def restore_point(*, initial=False):
         if (not (project / ".git").exists()
                 or run(["git", "rev-parse", "--show-toplevel"], cwd=project, capture=True).strip() != str(project)):
-            raise ValueError("build --restore-worktree-after-build requires a Git checkout at the project root.")
-        restore_commit = head_commit(project)
-        if restore_commit is None:
+            raise ValueError("--restore-worktree-after-build requires a Git checkout at the project root.")
+        commit = head_commit(project)
+        if commit is None:
+            if initial:
+                return None, None
             raise ValueError("build --restore-worktree-after-build requires an existing Git commit.")
-        restore_ref = run(["git", "rev-parse", "--symbolic-full-name", "HEAD"], cwd=project, capture=True).strip()
         if (run([*worktree_status, "--untracked-files=all"], cwd=project, capture=True).strip()
                 or run(["git", "clean", "-nd"], cwd=project, capture=True).strip()):
-            raise ValueError("build --restore-worktree-after-build requires a clean Git checkout; preserve existing local changes first.")
+            if initial:
+                raise ValueError("Cannot enable worktree restoration: the initial clone is not clean.")
+            raise ValueError("build --restore-worktree-after-build requires a clean Git checkout. Preserve existing local changes first.")
+        return commit, run(["git", "rev-parse", "--symbolic-full-name", "HEAD"], cwd=project, capture=True).strip()
+
+    if force_build and restore_worktree_after_build:
+        restore_commit, restore_ref = restore_point()
         if current.get("project_owned"):
             checkout_state = current.get("checkout", specification(current))
             if any(checkout_state[key] != desired[key] for key in ("git", "branch")):
@@ -1411,10 +1419,8 @@ def add(arguments, settings, identity, current=None, *, force_build=False, reaso
                 run(clone + ["--", arguments.git, str(project)], environment=git_environment, output=sys.stderr)
             if arguments.branch and branch != arguments.branch:
                 run(["git", "switch", "--create", arguments.branch], cwd=project)
-            if current is None and not subdomain_labels(desired) and getattr(arguments, "restore_worktree_after_build", False):
-                if run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=project, capture=True).strip():
-                    raise ValueError("Cannot enable worktree restoration: the initial clone is not clean.")
-                restore_commit = head_commit(project)
+            if current is None and not subdomain_labels(desired) and restore_worktree_after_build:
+                restore_commit, restore_ref = restore_point(initial=True)
         elif project_owned and arguments.git and checkout and any(checkout[key] != desired[key] for key in ("git", "branch")):
             branch = arguments.branch
             if branch is None:
@@ -1493,23 +1499,18 @@ def add(arguments, settings, identity, current=None, *, force_build=False, reaso
                     finally:
                         environment = load_environment(identity)
             if restore_commit is not None:
-                if restore_worktree_after_build:
-                    environment_project(environment)
-                    if project_identity(project) != environment["project_identity"]:
-                        raise ValueError("Cannot restore the worktree: the project directory was replaced.")
+                environment_project(environment)
+                if project_identity(project) != environment["project_identity"]:
+                    raise ValueError("Cannot restore the worktree: the project directory was replaced.")
                 if (run(["git", "rev-parse", "HEAD"], cwd=project, capture=True).strip() != restore_commit
-                        or (restore_worktree_after_build and run(["git", "rev-parse", "--symbolic-full-name", "HEAD"],
-                                              cwd=project, capture=True).strip() != restore_ref)):
+                        or run(["git", "rev-parse", "--symbolic-full-name", "HEAD"], cwd=project, capture=True).strip() != restore_ref):
                     raise ValueError("Cannot restore the worktree: HEAD changed during the build; changes were kept.")
-                if not restore_worktree_after_build or run([*worktree_status, "--untracked-files=no"], cwd=project, capture=True).strip():
+                if run([*worktree_status, "--untracked-files=no"], cwd=project, capture=True).strip():
                     run(["git", "restore", "--source=" + restore_commit, "--staged", "--worktree", "--", "."], cwd=project)
-                if restore_worktree_after_build:
-                    run(["git", "clean", "-fd"], cwd=project)
-                    if run([*worktree_status, "--untracked-files=all"], cwd=project, capture=True).strip():
-                        raise ValueError("build --restore-worktree-after-build could not clean the entire checkout; remaining changes were kept.")
-                    print(f"🧹 {hostname}: restored tracked files and removed untracked build files", file=sys.stderr)
-                else:
-                    print(f"🧹 {hostname}: restored tracked files after the initial build", file=sys.stderr)
+                run(["git", "clean", "-fd"], cwd=project)
+                if run([*worktree_status, "--untracked-files=all"], cwd=project, capture=True).strip():
+                    raise ValueError("Could not clean the entire checkout. Remaining changes were kept.")
+                print(f"🧹 {hostname}: restored tracked files and removed untracked build files", file=sys.stderr)
             # Services declared by the build in $LAMP_DATA_DIR/supervisor.conf start, restart or stop here.
             run(["supervisorctl", "reread"])
             run(["supervisorctl", "update"])
@@ -1893,7 +1894,7 @@ def main():
                 write_desired(entries, original)
             vars(arguments).update(requested)
             with environment_lock(identity):
-                result = add(arguments, settings, identity)
+                result = add(arguments, settings, identity, restore_worktree_after_build=arguments.restore_worktree_after_build)
         elif arguments.command == "reconcile":
             reconcile(settings, desired)
             return

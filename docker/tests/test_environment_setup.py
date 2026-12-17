@@ -372,12 +372,15 @@ class EnvironmentSetupTest(unittest.TestCase):
         return remote, script
 
     def test_restore_after_build_only_cleans_the_first_successful_clone(self):
-        remote, _ = self.prepare_restore_repository()
+        remote, script = self.prepare_restore_repository()
+        script.write_text(script.read_text() + 'mkdir -p vendor/new\nprintf build > vendor/new/result.php\n')
         self.invoke('add', '--id', self.identity, '--git', remote, '--branch', 'main', '--restore-worktree-after-build')
         project = control.PROJECTS / '_environments' / self.identity
         self.assertEqual('original', (project / 'generated.txt').read_text())
         self.assertEqual('original', (project / 'deleted.txt').read_text())
-        self.assertEqual('new', (project / 'untracked.txt').read_text())
+        self.assertFalse((project / 'untracked.txt').exists())
+        self.assertFalse((project / 'vendor').exists())
+        self.assertEqual('', self.run(['git', 'status', '--porcelain', '--untracked-files=all'], cwd=project))
         self.assertEqual('configuration', (project / '.env').read_text())
         self.assertEqual('dependency', (project / 'node_modules/package.txt').read_text())
         self.assertEqual('', subprocess.run(['git', 'diff', '--cached'], cwd=project, capture_output=True, text=True, check=True).stdout)
@@ -386,6 +389,8 @@ class EnvironmentSetupTest(unittest.TestCase):
         subprocess.run(['git', 'add', 'user.txt'], cwd=project, check=True)
         self.invoke('add', '--id', self.identity, '--restore-worktree-after-build')
         self.invoke('build', self.identity)
+        self.assertEqual('new', (project / 'untracked.txt').read_text())
+        self.assertEqual('build', (project / 'vendor/new/result.php').read_text())
         self.assertEqual('user changes', (project / 'user.txt').read_text())
         self.assertEqual('built', (project / 'generated.txt').read_text())
         self.assertFalse((project / 'deleted.txt').exists())
@@ -499,6 +504,15 @@ class EnvironmentSetupTest(unittest.TestCase):
         script.write_text(script.read_text() + 'git switch -c build-branch\n')
         with self.assertRaisesRegex(ValueError, 'HEAD changed'):
             self.invoke('build', '--restore-worktree-after-build', self.identity)
+        self.assertEqual('built', (project / 'generated.txt').read_text())
+        self.assertEqual('new', (project / 'untracked.txt').read_text())
+
+    def test_add_refuses_to_clean_after_switching_branches_at_the_same_commit(self):
+        remote, script = self.prepare_restore_repository()
+        script.write_text(script.read_text() + 'git switch -c build-branch\n')
+        with self.assertRaisesRegex(ValueError, 'HEAD changed'):
+            self.invoke('add', '--id', self.identity, '--git', remote, '--branch', 'main', '--restore-worktree-after-build')
+        project = control.PROJECTS / '_environments' / self.identity
         self.assertEqual('built', (project / 'generated.txt').read_text())
         self.assertEqual('new', (project / 'untracked.txt').read_text())
 
