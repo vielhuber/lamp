@@ -438,6 +438,70 @@ class EnvironmentSetupTest(unittest.TestCase):
             self.invoke('build', self.identity, '--restore-worktree-after-build')
         self.assertEqual(2, raised.exception.code)
 
+    def test_build_init_restores_tracked_and_removes_new_files(self):
+        remote, script = self.prepare_restore_repository()
+        self.invoke('add', '--id', self.identity, '--git', remote, '--branch', 'main', '--subdomain', 'static')
+        project = control.PROJECTS / 'static'
+        script.write_text(script.read_text() + 'mkdir -p output\nprintf build > output/result.txt\n'
+                          'printf staged > added.txt\ngit add added.txt\nprintf "%s" "$1" > .env\n')
+        self.invoke('build', '--init', '--directory', str(project), '--', 'argument with spaces')
+        self.assertEqual('original', (project / 'generated.txt').read_text())
+        self.assertEqual('original', (project / 'deleted.txt').read_text())
+        self.assertFalse((project / 'untracked.txt').exists())
+        self.assertFalse((project / 'added.txt').exists())
+        self.assertFalse((project / 'output').exists())
+        self.assertEqual('argument with spaces', (project / '.env').read_text())
+        self.assertEqual('dependency', (project / 'node_modules/package.txt').read_text())
+        self.assertEqual('', self.run(['git', 'status', '--porcelain'], cwd=project))
+        self.invoke('build', self.identity, '--', 'ordinary build')
+        self.assertEqual('built', (project / 'generated.txt').read_text())
+        self.assertEqual('new', (project / 'untracked.txt').read_text())
+
+    def test_build_init_rejects_existing_changes_before_running_the_build(self):
+        remote, script = self.prepare_restore_repository()
+        self.invoke('add', '--id', self.identity, '--git', remote, '--branch', 'main', '--subdomain', 'static')
+        project = control.PROJECTS / 'static'
+        script.write_text('touch build-ran\n')
+        for path, contents in (('user.txt', 'modified'), ('untracked.txt', 'user file'), ('empty', None)):
+            with self.subTest(path=path):
+                entry = project / path
+                if contents is None:
+                    entry.mkdir()
+                else:
+                    entry.write_text(contents)
+                with self.assertRaisesRegex(ValueError, 'requires a clean Git checkout'):
+                    self.invoke('build', '--init', self.identity)
+                self.assertFalse((project / 'build-ran').exists())
+                if contents is None:
+                    entry.rmdir()
+                else:
+                    self.assertEqual(contents, entry.read_text())
+                    if path == 'user.txt':
+                        entry.write_text('original')
+                    else:
+                        entry.unlink()
+                self.assertEqual('ready', control.load_environment(self.identity)['status'])
+
+    def test_failed_build_init_keeps_its_changes(self):
+        remote, script = self.prepare_restore_repository()
+        self.invoke('add', '--id', self.identity, '--git', remote, '--branch', 'main', '--subdomain', 'static')
+        project = control.PROJECTS / 'static'
+        script.write_text(script.read_text() + 'exit 3\n')
+        with self.assertRaisesRegex(RuntimeError, 'bash failed'):
+            self.invoke('build', '--init', self.identity)
+        self.assertEqual('built', (project / 'generated.txt').read_text())
+        self.assertEqual('new', (project / 'untracked.txt').read_text())
+
+    def test_build_init_does_not_restore_after_a_branch_switch_at_the_same_commit(self):
+        remote, script = self.prepare_restore_repository()
+        self.invoke('add', '--id', self.identity, '--git', remote, '--branch', 'main', '--subdomain', 'static')
+        project = control.PROJECTS / 'static'
+        script.write_text(script.read_text() + 'git switch -c build-branch\n')
+        with self.assertRaisesRegex(ValueError, 'HEAD changed'):
+            self.invoke('build', '--init', self.identity)
+        self.assertEqual('built', (project / 'generated.txt').read_text())
+        self.assertEqual('new', (project / 'untracked.txt').read_text())
+
     def test_restore_refuses_a_build_that_changed_head(self):
         remote, script = self.prepare_restore_repository()
         script.write_text(script.read_text() + 'git -c user.name=Test -c user.email=test@example.invalid commit -m "Build commit"\n')
